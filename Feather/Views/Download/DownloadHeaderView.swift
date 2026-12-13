@@ -6,29 +6,31 @@
 //
 
 import SwiftUI
+import UIKit
 import Combine
 import NimbleExtensions
 
-/// The header's contents on their own, with no surface or placement.
-///
-/// Shared by both presentations: the pre-26 overlay, which supplies its own
-/// glass, and the iOS 26 tab view accessory, where the system supplies it.
 struct DownloadHeaderContent: View {
-	@ObservedObject var downloadManager: DownloadManager
+	let download: Download
+	let usesCompactLayout: Bool
+	let queuedCount: Int
 
 	var body: some View {
 		VStack(spacing: 12) {
-			if let firstDownload = downloadManager.manualDownloads.first {
-				DownloadItemView(download: firstDownload)
+			DownloadItemView(
+				download: download,
+				usesCompactLayout: usesCompactLayout,
+				queuedCount: queuedCount
+			)
+			.id(ObjectIdentifier(download))
 
-				if downloadManager.manualDownloads.count > 1 {
-					HStack {
-						Spacer()
-						Text(verbatim: "+\(downloadManager.manualDownloads.count - 1)")
-							.font(.caption)
-							.foregroundColor(.secondary)
-							.padding(.vertical, 4)
-					}
+			if !usesCompactLayout, queuedCount > 0 {
+				HStack {
+					Spacer()
+					Text(verbatim: "+\(queuedCount)")
+						.font(.caption)
+						.foregroundColor(.secondary)
+						.padding(.vertical, 4)
 				}
 			}
 		}
@@ -36,104 +38,95 @@ struct DownloadHeaderContent: View {
 }
 
 struct DownloadHeaderView: View {
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
+	@Environment(\.dynamicTypeSize) private var dynamicTypeSize
 	@ObservedObject var downloadManager: DownloadManager
+	@State private var displayedDownload: Download?
+	@State private var headerHeight: CGFloat = 0
+	@State private var visibleHeight: CGFloat = 0
+	@State private var statusBarInset: CGFloat = 0
+
+	private var usesCompactLayout: Bool {
+		if #available(iOS 26, *) {
+			return !dynamicTypeSize.isAccessibilitySize
+		}
+		return false
+	}
 
 	var body: some View {
+		let downloads = downloadManager.manualDownloads
 		ZStack {
-			if !downloadManager.manualDownloads.isEmpty {
-				DownloadHeaderContent(downloadManager: downloadManager)
-				.padding(.horizontal, 16)
-				.padding(.vertical, 12)
-				// Keeps its own surface. Dropping it and letting safeAreaBar's blur
-				// carry the header does avoid stacking glass, but with the bar
-				// pinned over the navigation row the bare text then collides with
-				// the title and the toolbar buttons. The card is what separates the
-				// two rows.
+			if let displayedDownload {
+				DownloadHeaderContent(
+					download: displayedDownload,
+					usesCompactLayout: usesCompactLayout,
+					queuedCount: max(0, downloads.count - 1)
+				)
+				.padding(.horizontal, usesCompactLayout ? 20 : 24)
+				.padding(.vertical, usesCompactLayout ? 4 : 12)
+				.frame(maxWidth: .infinity, minHeight: usesCompactLayout ? 44 : nil)
 				.modifier(DownloadHeaderSurface())
-				.padding(.horizontal, 16)
-				.transition(.move(edge: .top).combined(with: .opacity))
+				.padding(.horizontal, 20)
+				.fixedSize(horizontal: false, vertical: true)
+				.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+					headerHeight = height
+					guard !downloadManager.manualDownloads.isEmpty else { return }
+					withAnimation(reduceMotion ? nil : .smooth) { visibleHeight = height }
+				}
 			}
 		}
-		.animation(.spring(), value: downloadManager.manualDownloads.count)
+		.modifier(DownloadHeaderReveal(height: visibleHeight, statusBarInset: $statusBarInset))
+		// Anchor to the window's status bar, independent of the extra navigation inset.
+		.padding(.top, max(statusBarInset - 6, 0))
+		.ignoresSafeArea(.container, edges: .top)
+		.onChange(of: downloads.first.map(ObjectIdentifier.init), initial: true) { _, _ in
+			if let first = downloads.first {
+				displayedDownload = first
+				// A new download can reverse a dismissal without changing the measured height.
+				withAnimation(reduceMotion ? nil : .smooth) { visibleHeight = headerHeight }
+			} else if let departing = displayedDownload {
+				// Keep the complete row and its glass alive until both have left the screen.
+				withAnimation(reduceMotion ? nil : .smooth, completionCriteria: .removed) {
+					visibleHeight = 0
+				} completion: {
+					guard displayedDownload === departing, downloadManager.manualDownloads.isEmpty else { return }
+					displayedDownload = nil
+					headerHeight = 0
+				}
+			}
+		}
 	}
 }
 
 extension View {
-	/// Floats the download header over this view, for releases without
-	/// `tabViewBottomAccessory`.
-	///
-	/// Overlay rather than safeAreaInset or safeAreaBar: both of those put the
-	/// header where the tab content does not reach, and a backdrop with nothing
-	/// rendered under it blurs to a flat fill. A FLEX capture of the safeAreaBar
-	/// build caught exactly that -- the header as a bare
-	/// `SwiftUI._UIInheritedView` on an `SDFLayer` with `opaque = YES` and no
-	/// `_UILiquidLensView` beneath it, while the tab bar and navigation platters
-	/// in the same tree had theirs. Overlaid, the list renders behind it and the
-	/// same modifier draws as real Liquid Glass.
+	/// Keeps scrolling content behind the header and navigation controls below it.
 	func downloadHeaderInset() -> some View {
-		modifier(DownloadHeaderPresentation(downloadManager: DownloadManager.shared))
+		overlay(alignment: .top) {
+			DownloadHeaderView(downloadManager: DownloadManager.shared)
+		}
 	}
 }
 
-/// Places the header above the navigation bar without starving its glass.
-///
-/// Apple's rule is that Liquid Glass "blurs content behind it", so the header
-/// only lenses where something renders underneath. Stacking it above the tab
-/// view puts it where nothing does, and the effect collapses to a flat fill --
-/// a FLEX capture of that build caught it as a `SwiftUI._UIInheritedView` on an
-/// `SDFLayer` with `opaque = YES` and no `_UILiquidLensView` beneath it.
-///
-/// So rather than move the header somewhere content already reaches, bring the
-/// content up to the header: grow the hosting controller's top safe area by the
-/// header's height. UIKit propagates that inset, so the navigation bar lays out
-/// below the header instead of under it, while the list keeps its frame at the
-/// top of the window and merely insets its content -- exactly how a list scrolls
-/// under a navigation bar. The header then has live content behind it and the
-/// same `glassEffect` renders as a real lens, with the layout unchanged.
-private struct DownloadHeaderPresentation: ViewModifier {
-	@ObservedObject var downloadManager: DownloadManager
-	@State private var headerHeight: CGFloat = 0
-	@State private var statusBarInset: CGFloat = 0
+/// Slide the intact capsule through the space below the status bar. The navigation
+/// inset follows the same animated height, including when the slide reverses.
+private struct DownloadHeaderReveal: ViewModifier, Animatable {
+	var height: CGFloat
+	@Binding var statusBarInset: CGFloat
 
-	private var isShowing: Bool { !downloadManager.manualDownloads.isEmpty }
+	var animatableData: CGFloat {
+		get { height }
+		set { height = newValue }
+	}
 
 	func body(content: Content) -> some View {
+		let inset = max(0, height)
 		content
-			.overlay(alignment: .top) {
-				DownloadHeaderView(downloadManager: downloadManager)
-					.background {
-						GeometryReader { proxy in
-							Color.clear.preference(
-								key: DownloadHeaderHeightKey.self,
-								value: proxy.size.height
-							)
-						}
-					}
-					// Sit against the status bar, not the grown safe area. Without
-					// this the header slides down by the very inset it asks for,
-					// landing back on the navigation bar it was meant to clear.
-					//
-					// The window inset clears the Dynamic Island and then adds a
-					// margin; pulling that margin back puts the card flush under
-					// the island so no strip of content shows between them.
-					.padding(.top, max(statusBarInset - 6, 0))
-					.ignoresSafeArea(.container, edges: .top)
+			.frame(height: inset, alignment: .bottom)
+			.clipped()
+			.background {
+				RootSafeAreaTopInset(inset: inset, statusBarInset: $statusBarInset)
+					.frame(width: 0, height: 0)
 			}
-			.onPreferenceChange(DownloadHeaderHeightKey.self) { headerHeight = $0 }
-			.background(
-				RootSafeAreaTopInset(
-					inset: isShowing ? headerHeight : 0,
-					statusBarInset: $statusBarInset
-				)
-				.frame(width: 0, height: 0)
-			)
-	}
-}
-
-private struct DownloadHeaderHeightKey: PreferenceKey {
-	static var defaultValue: CGFloat = 0
-	static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-		value = max(value, nextValue())
 	}
 }
 
@@ -168,134 +161,105 @@ private struct RootSafeAreaTopInset: UIViewRepresentable {
 			}
 
 			guard let root = window.rootViewController else { return }
-			guard abs(root.additionalSafeAreaInsets.top - inset) > 0.5 else { return }
+			guard root.additionalSafeAreaInsets.top != inset else { return }
 			root.additionalSafeAreaInsets.top = inset
 		}
 	}
 }
 
 
-/// Backdrop for the download header.
-///
-/// The header is transient chrome floating above the tab content, so it belongs
-/// to the navigation layer and takes Liquid Glass on iOS 26. It is read-only
-/// status, so the glass is deliberately not `.interactive()` — nothing in here
-/// is tappable, and press affordance on unpressable content misleads.
-///
-/// `.regular` rather than `.clear`: clear needs media-rich content behind it and
-/// a dimming layer to stay legible, neither of which applies over a plain app
-/// background.
 private struct DownloadHeaderSurface: ViewModifier {
-	private var shape: RoundedRectangle {
-		RoundedRectangle(cornerRadius: 22, style: .continuous)
-	}
-
 	@ViewBuilder
 	func body(content: Content) -> some View {
 		if #available(iOS 26, *) {
-			// UIKit's UIGlassEffect rather than SwiftUI's glassEffect. The search
-			// field and toolbar platters render through UIVisualEffectView, and
-			// that is the look being matched here; SwiftUI's modifier resolved to
-			// a SwiftUI._UIInheritedView on an SDFLayer in a FLEX capture, with no
-			// lens view, and read as an ordinary blur on device.
 			content.background {
-				SystemGlassBackdrop(cornerRadius: 22)
+				SystemGlassBackdrop()
 			}
 		} else {
-			// Deployment target is iOS 16, so pre-26 needs a real backdrop of its
-			// own — without one the header reads as loose text over the content.
-			content.background(.regularMaterial, in: shape)
+			content.background(.regularMaterial, in: Capsule())
 		}
 	}
 }
 
-/// The system glass material, via UIKit.
-///
-/// `UIGlassEffect` is a `UIVisualEffect`, so this renders through a real
-/// `UIVisualEffectView` backdrop -- the same path the navigation platters and
-/// the search field take. SwiftUI's `glassEffect(_:in:)` resolves to its own
-/// SDF-based rendering instead, which reads as a plain blur here.
 @available(iOS 26, *)
 private struct SystemGlassBackdrop: UIViewRepresentable {
-	let cornerRadius: CGFloat
-
-	final class Coordinator {
-		var glass: UIVisualEffectView?
-	}
-
-	func makeCoordinator() -> Coordinator { Coordinator() }
-
 	func makeUIView(context: Context) -> UIVisualEffectView {
-		// Per UIGlassEffect.h: with UIGlassContainerEffect "you can add individual
-		// glass elements to the visual effect view's contentView by nesting
-		// UIVisualEffectView's configured with UIGlassEffect. In that
-		// configuration, the glass container will render all glass elements in one
-		// combined view".
-		//
-		// That nesting is what composes glass. A lone UIGlassEffect view only adds
-		// a _UIVisualEffectBackdropView -- a blur -- which is what a FLEX capture
-		// of the previous build showed, with no _UILiquidLensView of the kind the
-		// navigation platters and tab bar carry.
-		let container = UIVisualEffectView(effect: UIGlassContainerEffect())
-		container.isUserInteractionEnabled = false
-
 		let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+		glass.cornerConfiguration = .capsule()
 		glass.isUserInteractionEnabled = false
-		glass.clipsToBounds = true
-		glass.layer.cornerRadius = cornerRadius
-		glass.layer.cornerCurve = .continuous
-		glass.translatesAutoresizingMaskIntoConstraints = false
-		container.contentView.addSubview(glass)
-
-		NSLayoutConstraint.activate([
-			glass.leadingAnchor.constraint(equalTo: container.contentView.leadingAnchor),
-			glass.trailingAnchor.constraint(equalTo: container.contentView.trailingAnchor),
-			glass.topAnchor.constraint(equalTo: container.contentView.topAnchor),
-			glass.bottomAnchor.constraint(equalTo: container.contentView.bottomAnchor)
-		])
-
-		context.coordinator.glass = glass
-		return container
+		return glass
 	}
 
-	func updateUIView(_ uiView: UIVisualEffectView, context: Context) {
-		context.coordinator.glass?.layer.cornerRadius = cornerRadius
-	}
+	func updateUIView(_ uiView: UIVisualEffectView, context: Context) {}
 }
 
 struct DownloadItemView: View {
 	let download: Download
+	let usesCompactLayout: Bool
+	let queuedCount: Int
 	@State private var progress: Double = 0
 	@State private var bytesDownloaded: Int64 = 0
 	@State private var totalBytes: Int64 = 0
 	@State private var unpackageProgress: Double = 0
 	
 	var body: some View {
+		let filename = Text(download.fileName)
+			.font(.subheadline)
+			.lineLimit(1)
+		let progressBar = ProgressView(value: overallProgress)
+			.progressViewStyle(.linear)
+		let percentage = Text(verbatim: "\(Int(overallProgress * 100))%")
+			.contentTransition(.numericText())
+
 		VStack(alignment: .leading, spacing: 4) {
-			Text(download.fileName)
-				.font(.subheadline)
-				.lineLimit(1)
-			
-			ProgressView(value: overallProgress)
-				.progressViewStyle(.linear)
-			
-			HStack {
-				Text(verbatim: "\(Int(overallProgress * 100))%")
-					.contentTransition(.numericText())
-				Spacer()
-				if totalBytes > 0 {
-					Text(verbatim: "\($bytesDownloaded.wrappedValue.formattedByteCount) / \(totalBytes.formattedByteCount)")
-						.contentTransition(.numericText())
+			if usesCompactLayout {
+				HStack(alignment: .firstTextBaseline, spacing: 8) {
+					filename
+					Spacer(minLength: 0)
+					HStack(spacing: 8) {
+						percentage.monospacedDigit()
+						if queuedCount > 0 {
+							Text(verbatim: "+\(queuedCount)")
+						}
+					}
+					.font(.caption)
+					.foregroundStyle(.secondary)
+					.fixedSize()
 				}
+
+				HStack(spacing: 8) {
+					progressBar.frame(minWidth: 44)
+					if totalBytes > 0 {
+						transferSize
+							.font(.caption)
+							.foregroundStyle(.secondary)
+							.lineLimit(1)
+					}
+				}
+			} else {
+				filename
+				progressBar
+				HStack {
+					percentage
+					Spacer()
+					if totalBytes > 0 {
+						transferSize
+					}
+				}
+				.font(.caption)
+				.foregroundColor(.secondary)
 			}
-			.font(.caption)
-			.foregroundColor(.secondary)
 		}
-		.padding(.vertical, 4)
+		.padding(.vertical, usesCompactLayout ? 0 : 4)
 		.onReceive(download.$progress) { self.progress = $0 }
 		.onReceive(download.$bytesDownloaded) { self.bytesDownloaded = $0 }
 		.onReceive(download.$totalBytes) { self.totalBytes = $0 }
 		.onReceive(download.$unpackageProgress) { self.unpackageProgress = $0 }
+	}
+
+	private var transferSize: some View {
+		Text(verbatim: "\(bytesDownloaded.formattedByteCount) / \(totalBytes.formattedByteCount)")
+			.contentTransition(.numericText())
 	}
 	
 	private var overallProgress: Double {
