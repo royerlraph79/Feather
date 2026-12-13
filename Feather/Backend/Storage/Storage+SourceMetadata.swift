@@ -167,16 +167,18 @@ extension Storage {
 		guard let appUUID else {
 			return
 		}
-		
-		let request: NSFetchRequest<AppSourceMetadata> = AppSourceMetadata.fetchRequest()
-		request.predicate = NSPredicate(format: "appUUID == %@", appUUID)
-		
+
 		do {
-			let metadata = try context.fetch(request)
-			metadata.forEach(context.delete)
+			try Self.deleteSourceMetadata(for: appUUID, in: context)
 			saveContext()
 		} catch {
 		}
+	}
+
+	static func deleteSourceMetadata(for appUUID: String, in context: NSManagedObjectContext) throws {
+		let request: NSFetchRequest<AppSourceMetadata> = AppSourceMetadata.fetchRequest()
+		request.predicate = NSPredicate(format: "appUUID == %@", appUUID)
+		try context.fetch(request).forEach(context.delete)
 	}
 	
 	func deleteSourceMetadata(kind: SourceLinkedAppKind) {

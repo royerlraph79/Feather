@@ -12,6 +12,7 @@ import Foundation
 final class Storage: ObservableObject {
 	static let shared = Storage()
 	let container: NSPersistentContainer
+	@MainActor private(set) lazy var libraryDeletionContext = container.newBackgroundContext()
 	
 	private let _name: String = "Feather"
 

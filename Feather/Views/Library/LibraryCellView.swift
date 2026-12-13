@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import CoreData
 import NimbleExtensions
 import NimbleViews
 
@@ -17,20 +18,39 @@ struct LibraryCellView: View {
 	@State private var _signedUpdateConfirmation: AppUpdate?
 	@State private var _isSignedUpdateConfirmationPresented = false
 
-	var certInfo: Date.ExpirationInfo? {
-		Storage.shared.getCertificate(from: app)?.expiration?.expirationInfo()
+	struct Presentation {
+		let id: NSManagedObjectID
+		let uuid: String?
+		let name: String?
+		let version: String?
+		let identifier: String?
+		let isSigned: Bool
+		let certInfo: Date.ExpirationInfo?
+		let certRevoked: Bool
+		let directory: URL?
+
+		init(app: NSManagedObject & AppInfoPresentable) {
+			let certificate = Storage.shared.getCertificate(from: app)
+			id = app.objectID
+			uuid = app.uuid
+			name = app.name
+			version = app.version
+			identifier = app.identifier
+			isSigned = app.isSigned
+			certInfo = certificate?.expiration?.expirationInfo()
+			certRevoked = certificate?.revoked == true
+			directory = Storage.shared.getUuidDirectory(for: app)
+		}
 	}
 	
-	var certRevoked: Bool {
-		Storage.shared.getCertificate(from: app)?.revoked == true
-	}
-	
-	var app: AppInfoPresentable
+	let app: Presentation
 	@Binding var selectedInfoAppPresenting: AnyApp?
 	@Binding var selectedSigningAppPresenting: AnyApp?
 	@Binding var selectedInstallAppPresenting: AnyApp?
 	@Binding var selectedAppUUIDs: Set<String>
-	var onSwipeDelete: (AppInfoPresentable) -> Void
+	let resolveApp: () -> AppInfoPresentable?
+	let onSwipeDelete: () -> Void
+	let onContextDelete: () -> Void
 	
 	// MARK: Selections
 	private var _isSelected: Bool {
@@ -39,7 +59,7 @@ struct LibraryCellView: View {
 	}
 	
 	private func _toggleSelection() {
-		guard let uuid = app.uuid else { return }
+		guard let uuid = app.uuid, resolveApp() != nil else { return }
 		if selectedAppUUIDs.contains(uuid) {
 			selectedAppUUIDs.remove(uuid)
 		} else {
@@ -52,7 +72,7 @@ struct LibraryCellView: View {
 		let isRegular = horizontalSizeClass != .compact
 		let isEditing = editMode?.wrappedValue == .active
 		
-		HStack(spacing: 18) {
+		let row = HStack(spacing: 18) {
 			if isEditing {
 				Button {
 					_toggleSelection()
@@ -64,7 +84,7 @@ struct LibraryCellView: View {
 				.buttonStyle(.borderless)
 			}
 			
-			_appIcon(for: app)
+			_appIcon()
 			
 			NBTitleWithSubtitleView(
 				title: app.name ?? .localized("Unknown"),
@@ -73,7 +93,7 @@ struct LibraryCellView: View {
 			)
 			
 			if !isEditing {
-				_buttonActions(for: app)
+				_buttonActions()
 			}
 		}
 		.padding(isRegular ? 12 : 0)
@@ -89,20 +109,28 @@ struct LibraryCellView: View {
 				_toggleSelection()
 			}
 		}
-		.swipeActions(edge: .trailing, allowsFullSwipe: true) {
-			if !isEditing {
-				Button(.localized("Delete"), systemImage: "trash", role: .destructive) {
-					onSwipeDelete(app)
+		Group {
+			if isRegular {
+				row.swipeActions(edge: .trailing, allowsFullSwipe: true) {
+					if !isEditing {
+						Button(.localized("Delete"), systemImage: "trash", role: .destructive) {
+							onSwipeDelete()
+						}
+					}
 				}
+			} else {
+				row
 			}
 		}
 		.contextMenu {
 			if !isEditing {
-				_contextActions(for: app)
+				_contextActions()
 				Divider()
-				_contextActionsExtra(for: app)
+				_contextActionsExtra()
 				Divider()
-				_actions(for: app)
+				Button(.localized("Delete"), systemImage: "trash", role: .destructive) {
+					onContextDelete()
+				}
 			}
 		}
 		.confirmationDialog(
@@ -111,7 +139,7 @@ struct LibraryCellView: View {
 			titleVisibility: .visible
 		) {
 			Button(.localized("Install Current Version"), systemImage: "square.and.arrow.down") {
-				selectedInstallAppPresenting = AnyApp(base: app)
+				_present($selectedInstallAppPresenting)
 			}
 			if let update = _signedUpdateConfirmation {
 				Button(.localized("Download Update"), systemImage: "arrow.down.circle") {
@@ -138,10 +166,14 @@ struct LibraryCellView: View {
 
 // MARK: - Extension: View
 extension LibraryCellView {
-	private func _appIcon(for app: AppInfoPresentable) -> some View {
-		FRAppIconView(app: app, size: 57)
+	private var _appUpdate: AppUpdate? {
+		app.uuid.flatMap { updateManager.updates[$0] }
+	}
+
+	private func _appIcon() -> some View {
+		FRAppIconView(appDirectory: app.directory, size: 57)
 			.overlay(alignment: .topTrailing) {
-				if updateManager.update(for: app) != nil {
+				if _appUpdate != nil {
 					Image(systemName: "arrow.down.circle.fill")
 						.font(.system(size: 18, weight: .semibold))
 						.symbolRenderingMode(.palette)
@@ -158,70 +190,58 @@ extension LibraryCellView {
 	}
 	
 	@ViewBuilder
-	private func _actions(for app: AppInfoPresentable) -> some View {
-		Button(.localized("Delete"), systemImage: "trash", role: .destructive) {
-			Storage.shared.deleteApp(for: app)
-		}
-	}
-	
-	@ViewBuilder
-	private func _contextActions(for app: AppInfoPresentable) -> some View {
+	private func _contextActions() -> some View {
 		Button(.localized("Get Info"), systemImage: "info.circle") {
-			selectedInfoAppPresenting = AnyApp(base: app)
+			_present($selectedInfoAppPresenting)
 		}
 	}
 	
 	@ViewBuilder
-	private func _contextActionsExtra(for app: AppInfoPresentable) -> some View {
-		if let update = updateManager.update(for: app) {
+	private func _contextActionsExtra() -> some View {
+		if let update = _appUpdate {
 			Button(.localized("Update"), systemImage: "arrow.down.circle") {
-				if app.isSigned {
-					_signedUpdateConfirmation = update
-					_isSignedUpdateConfirmationPresented = true
-				} else {
-					_startUpdateDownload(update)
-				}
+				_selectUpdate(update)
 			}
 		}
 		
 		if app.isSigned {
 			if let id = app.identifier {
 				Button(.localized("Open"), systemImage: "app.badge.checkmark") {
+					guard resolveApp() != nil else { return }
 					UIApplication.openApp(with: id)
 				}
 			}
 			Button(.localized("Install"), systemImage: "square.and.arrow.down") {
-				selectedInstallAppPresenting = AnyApp(base: app)
+				_present($selectedInstallAppPresenting)
 			}
 			Button(.localized("Re-sign"), systemImage: "signature") {
-				selectedSigningAppPresenting = AnyApp(base: app)
+				_present($selectedSigningAppPresenting)
 			}
 			Button(.localized("Export"), systemImage: "square.and.arrow.up") {
-				selectedInstallAppPresenting = AnyApp(base: app, archive: true)
+				_present($selectedInstallAppPresenting, archive: true)
 			}
 		} else {
 			Button(.localized("Install"), systemImage: "square.and.arrow.down") {
-				selectedInstallAppPresenting = AnyApp(base: app)
+				_present($selectedInstallAppPresenting)
 			}
 			Button(.localized("Sign"), systemImage: "signature") {
-				selectedSigningAppPresenting = AnyApp(base: app)
+				_present($selectedSigningAppPresenting)
 			}
 		}
 	}
 	
 	@ViewBuilder
-	private func _buttonActions(for app: AppInfoPresentable) -> some View {
+	private func _buttonActions() -> some View {
 		Group {
-			if let update = updateManager.update(for: app) {
+			if let update = _appUpdate {
 				if app.isSigned {
 					Button {
-						_signedUpdateConfirmation = update
-						_isSignedUpdateConfirmationPresented = true
+						_selectUpdate(update)
 					} label: {
 						FRExpirationPillView(
 							title: .localized("Install"),
-							revoked: certRevoked,
-							expiration: certInfo
+							revoked: app.certRevoked,
+							expiration: app.certInfo
 						)
 					}
 				} else {
@@ -237,17 +257,17 @@ extension LibraryCellView {
 				}
 			} else if app.isSigned {
 				Button {
-					selectedInstallAppPresenting = AnyApp(base: app)
+					_present($selectedInstallAppPresenting)
 				} label: {
 					FRExpirationPillView(
 						title: .localized("Install"),
-						revoked: certRevoked,
-						expiration: certInfo
+						revoked: app.certRevoked,
+						expiration: app.certInfo
 					)
 				}
 			} else {
 				Button {
-					selectedSigningAppPresenting = AnyApp(base: app)
+					_present($selectedSigningAppPresenting)
 				} label: {
 					FRExpirationPillView(
 						title: .localized("Sign"),
@@ -259,8 +279,24 @@ extension LibraryCellView {
 		}
 		.buttonStyle(.borderless)
 	}
+
+	private func _present(_ selection: Binding<AnyApp?>, archive: Bool = false) {
+		guard let app = resolveApp() else { return }
+		selection.wrappedValue = AnyApp(base: app, archive: archive)
+	}
+
+	private func _selectUpdate(_ update: AppUpdate) {
+		if app.isSigned {
+			guard resolveApp() != nil else { return }
+			_signedUpdateConfirmation = update
+			_isSignedUpdateConfirmationPresented = true
+		} else {
+			_startUpdateDownload(update)
+		}
+	}
 	
 	private func _startUpdateDownload(_ update: AppUpdate) {
+		guard resolveApp() != nil else { return }
 		_ = DownloadManager.shared.startDownload(
 			from: update.downloadURL,
 			id: "FeatherManualDownload_Update_\(update.localUUID)",

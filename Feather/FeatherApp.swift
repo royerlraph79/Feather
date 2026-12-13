@@ -29,6 +29,7 @@ struct FeatherApp: App {
 				.environment(\.managedObjectContext, storage.context)
 				.onOpenURL(perform: _handleURL)
 				.downloadHeaderInset()
+				.task { await storage.retryLibraryFileCleanup() }
 			.onReceive(NotificationCenter.default.publisher(for: .heartbeatInvalidHost)) { _ in
 				DispatchQueue.main.async {
 					UIAlertController.showAlertWithOk(

@@ -11,6 +11,7 @@ import NimbleViews
 
 // MARK: - View
 struct LibraryView: View {
+	@Environment(\.horizontalSizeClass) private var horizontalSizeClass
 	@StateObject var downloadManager = DownloadManager.shared
 	@StateObject var updateManager = UpdateManager.shared
 	
@@ -25,7 +26,8 @@ struct LibraryView: View {
 	
 	// MARK: Selection State
 	@State private var _selectedAppUUIDs: Set<String> = []
-	@State private var _pendingSwipeDeletionUUIDs: Set<String> = []
+	@State private var _pendingAppDeletions: [NSManagedObjectID: DeletionStatus] = [:]
+	@State private var _deletionError: String?
 	@State private var _editMode: EditMode = .inactive
 	
 	@State private var _searchText = ""
@@ -34,24 +36,30 @@ struct LibraryView: View {
 	
 	@Namespace private var _namespace
 	
-	// horror
-	private func filteredAndSortedApps<T>(from apps: FetchedResults<T>) -> [T] where T: NSManagedObject {
-		apps.filter {
-			if let uuid = $0.value(forKey: "uuid") as? String,
-				_pendingSwipeDeletionUUIDs.contains(uuid) {
-				return false
-			}
-			return _searchText.isEmpty ||
-				(($0.value(forKey: "name") as? String)?.localizedCaseInsensitiveContains(_searchText) ?? false)
+	private enum DeletionStatus {
+		case saving
+		case saved
+	}
+
+	private func _matchingApps<T>(from apps: FetchedResults<T>, scope: Scope) -> [T]
+	where T: NSManagedObject & AppInfoPresentable {
+		guard _selectedScope == .all || _selectedScope == scope else { return [] }
+		return apps.filter {
+			guard !$0.isDeleted, $0.managedObjectContext != nil else { return false }
+			return _searchText.isEmpty || ($0.name?.localizedCaseInsensitiveContains(_searchText) ?? false)
 		}
 	}
-	
-	private var _filteredSignedApps: [Signed] {
-		filteredAndSortedApps(from: _signedApps)
+
+	private func _visibleRows<T>(from apps: [T]) -> [LibraryCellView.Presentation]
+	where T: NSManagedObject & AppInfoPresentable {
+		apps.compactMap { app in
+			guard _pendingAppDeletions[app.objectID] == nil else { return nil }
+			return LibraryCellView.Presentation(app: app)
+		}
 	}
-	
-	private var _filteredImportedApps: [Imported] {
-		filteredAndSortedApps(from: _importedApps)
+
+	private var _fetchedAppIDs: Set<NSManagedObjectID> {
+		Set(_signedApps.lazy.map(\.objectID)).union(_importedApps.lazy.map(\.objectID))
 	}
 	
 	// MARK: Fetch
@@ -75,49 +83,35 @@ struct LibraryView: View {
 	
 	// MARK: Body
 	var body: some View {
+		let matchingSignedApps = _matchingApps(from: _signedApps, scope: .signed)
+		let matchingImportedApps = _matchingApps(from: _importedApps, scope: .imported)
+		let visibleSignedApps = _visibleRows(from: matchingSignedApps)
+		let visibleImportedApps = _visibleRows(from: matchingImportedApps)
+
 		NBNavigationView(.localized("Library")) {
 			NBListAdaptable {
-				if
-					!_filteredSignedApps.isEmpty,
-					_selectedScope == .all || _selectedScope == .signed
-				{
+				// Keep the section in place while its last row leaves through the native swipe.
+				if !matchingSignedApps.isEmpty {
 					NBSection(
 						.localized("Signed"),
-						secondary: _filteredSignedApps.count.description
+						secondary: visibleSignedApps.count.description
 					) {
-						ForEach(_filteredSignedApps, id: \.uuid) { app in
-							LibraryCellView(
-								app: app,
-								selectedInfoAppPresenting: $_selectedInfoAppPresenting,
-								selectedSigningAppPresenting: $_selectedSigningAppPresenting,
-								selectedInstallAppPresenting: $_selectedInstallAppPresenting,
-								selectedAppUUIDs: $_selectedAppUUIDs,
-								onSwipeDelete: _swipeDeleteApp
-							)
-							.compatMatchedTransitionSource(id: app.uuid ?? "", ns: _namespace)
+						ForEach(visibleSignedApps, id: \.uuid) { row in
+							_libraryCell(for: row)
 						}
+						.onDelete(perform: _swipeDeleteAction(for: visibleSignedApps))
 					}
 				}
 				
-				if
-					!_filteredImportedApps.isEmpty,
-					_selectedScope == .all || _selectedScope == .imported
-				{
+				if !matchingImportedApps.isEmpty {
 					NBSection(
 						.localized("Imported"),
-						secondary: _filteredImportedApps.count.description
+						secondary: visibleImportedApps.count.description
 					) {
-						ForEach(_filteredImportedApps, id: \.uuid) { app in
-							LibraryCellView(
-								app: app,
-								selectedInfoAppPresenting: $_selectedInfoAppPresenting,
-								selectedSigningAppPresenting: $_selectedSigningAppPresenting,
-								selectedInstallAppPresenting: $_selectedInstallAppPresenting,
-								selectedAppUUIDs: $_selectedAppUUIDs,
-								onSwipeDelete: _swipeDeleteApp
-							)
-							.compatMatchedTransitionSource(id: app.uuid ?? "", ns: _namespace)
+						ForEach(visibleImportedApps, id: \.uuid) { row in
+							_libraryCell(for: row)
 						}
+						.onDelete(perform: _swipeDeleteAction(for: visibleImportedApps))
 					}
 				}
 			}
@@ -129,15 +123,14 @@ struct LibraryView: View {
 			}
 			.scrollDismissesKeyboard(.interactively)
 			.overlay {
-				if
-					_filteredSignedApps.isEmpty,
-					_filteredImportedApps.isEmpty
-				{
+				if matchingSignedApps.isEmpty, matchingImportedApps.isEmpty {
 					if #available(iOS 17, *) {
 						ContentUnavailableView {
 							Label(.localized("No Apps"), systemImage: "questionmark.app.fill")
 						} description: {
-							Text(.localized("Get started by importing your first IPA file."))
+							if _signedApps.isEmpty, _importedApps.isEmpty {
+								Text(.localized("Get started by importing your first IPA file."))
+							}
 						} actions: {
 							Menu {
 								_importActions()
@@ -246,6 +239,14 @@ struct LibraryView: View {
 					}
 				}
 			}
+			.alert(.localized("Error"), isPresented: Binding(
+				get: { _deletionError != nil },
+				set: { if !$0 { _deletionError = nil } }
+			), presenting: _deletionError) { _ in
+				Button(.localized("OK"), role: .cancel) {}
+			} message: { error in
+				Text(error)
+			}
 			.onReceive(NotificationCenter.default.publisher(for: Notification.Name("Feather.installApp"))) { _ in
 				if let latest = _signedApps.first {
 					_selectedInstallAppPresenting = AnyApp(base: latest)
@@ -259,12 +260,30 @@ struct LibraryView: View {
 			.onChange(of: updateManager.isChecking) { isChecking in
 				_handleUpdateCheckStateChange(isChecking)
 			}
+			.onChange(of: _fetchedAppIDs) { _, ids in
+				_acknowledgeDeletions(fetchedIDs: ids)
+			}
 		}
 	}
 }
 
 // MARK: - Extension: View
 extension LibraryView {
+	private func _libraryCell(for presentation: LibraryCellView.Presentation) -> some View {
+		let id = presentation.id
+		return LibraryCellView(
+			app: presentation,
+			selectedInfoAppPresenting: $_selectedInfoAppPresenting,
+			selectedSigningAppPresenting: $_selectedSigningAppPresenting,
+			selectedInstallAppPresenting: $_selectedInstallAppPresenting,
+			selectedAppUUIDs: $_selectedAppUUIDs,
+			resolveApp: { _liveApp(with: id) },
+			onSwipeDelete: { _deleteApps(with: [id], animation: nil) },
+			onContextDelete: { _deleteApps(with: [id], animation: .snappy) }
+		)
+		.compatMatchedTransitionSource(id: presentation.uuid ?? "", ns: _namespace)
+	}
+
 	@ViewBuilder
 	private func _importActions() -> some View {
 		Button(.localized("Import from Files"), systemImage: "folder") {
@@ -276,53 +295,80 @@ extension LibraryView {
 	}
 }
 
-// MARK: - Extension: Bulk Delete
+// MARK: - Extension: Library Deletion
 extension LibraryView {
-	private func _swipeDeleteApp(_ app: AppInfoPresentable) {
-		guard let uuid = app.uuid else { return }
-		guard !_pendingSwipeDeletionUUIDs.contains(uuid) else { return }
+	private func _swipeDeleteAction(for rows: [LibraryCellView.Presentation]) -> ((IndexSet) -> Void)? {
+		guard horizontalSizeClass == .compact, !_editMode.isEditing else { return nil }
+		return { offsets in
+			// The List supplies offsets in the displayed order for this swipe.
+			let ids = offsets.compactMap { rows.indices.contains($0) ? rows[$0].id : nil }
+			_deleteApps(with: ids, animation: .default)
+		}
+	}
 
-		// Keep the managed object alive while SwiftUI finishes the destructive swipe.
-		withAnimation(.snappy) {
-			_pendingSwipeDeletionUUIDs.insert(uuid)
+	private func _liveApp(with id: NSManagedObjectID) -> AppInfoPresentable? {
+		guard _pendingAppDeletions[id] == nil,
+			  let record = Storage.shared.context.registeredObject(for: id),
+			  !record.isDeleted
+		else {
+			return nil
+		}
+		return record as? AppInfoPresentable
+	}
+
+	private func _deleteApps(with ids: [NSManagedObjectID], animation: Animation?) {
+		let targets = ids.filter { _liveApp(with: $0) != nil }
+		guard !targets.isEmpty else { return }
+
+		let markPending = {
+			for id in targets {
+				_pendingAppDeletions[id] = .saving
+			}
+		}
+		if let animation {
+			withAnimation(animation, markPending)
+		} else {
+			// The destructive swipe already owns the row's exit animation.
+			markPending()
 		}
 
 		Task { @MainActor in
-			try? await Task.sleep(for: .milliseconds(450))
-			Storage.shared.deleteApp(for: app)
-			// Give the fetch request time to remove the object before clearing the UI guard.
-			try? await Task.sleep(for: .milliseconds(150))
-			_pendingSwipeDeletionUUIDs.remove(uuid)
+			for id in targets {
+				do {
+					try await Storage.shared.deleteLibraryApp(with: id)
+					_pendingAppDeletions[id] = .saved
+					_acknowledgeDeletions(fetchedIDs: _fetchedAppIDs)
+				} catch {
+					withAnimation(.snappy) {
+						_pendingAppDeletions[id] = nil
+					}
+					_deletionError = [_deletionError, error.localizedDescription]
+						.compactMap { $0 }
+						.joined(separator: "\n")
+				}
+			}
+		}
+	}
+
+	private func _acknowledgeDeletions(fetchedIDs: Set<NSManagedObjectID>) {
+		let acknowledged = _pendingAppDeletions.keys.filter {
+			_pendingAppDeletions[$0] == .saved && !fetchedIDs.contains($0)
+		}
+		for id in acknowledged {
+			_pendingAppDeletions[id] = nil
 		}
 	}
 
 	private func _bulkDeleteSelectedApps() {
-		let selectedApps = _getAllApps().filter { app in
-			guard let uuid = app.uuid else { return false }
-			return _selectedAppUUIDs.contains(uuid)
+		let matchingApps: [NSManagedObject & AppInfoPresentable] =
+			_matchingApps(from: _signedApps, scope: .signed) +
+			_matchingApps(from: _importedApps, scope: .imported)
+		let selectedIDs = matchingApps.compactMap { app -> NSManagedObjectID? in
+			guard let uuid = app.uuid, _selectedAppUUIDs.contains(uuid) else { return nil }
+			return app.objectID
 		}
-		
-		for app in selectedApps {
-			Storage.shared.deleteApp(for: app)
-		}
-		
+		_deleteApps(with: selectedIDs, animation: .snappy)
 		_selectedAppUUIDs.removeAll()
-		
-		// _editMode = .inactive
-	}
-	
-	private func _getAllApps() -> [AppInfoPresentable] {
-		var allApps: [AppInfoPresentable] = []
-		
-		if _selectedScope == .all || _selectedScope == .signed {
-			allApps.append(contentsOf: _filteredSignedApps)
-		}
-		
-		if _selectedScope == .all || _selectedScope == .imported {
-			allApps.append(contentsOf: _filteredImportedApps)
-		}
-		
-		return allApps
 	}
 	
 	private func _checkForUpdates() async {

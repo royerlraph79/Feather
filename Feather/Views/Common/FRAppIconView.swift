@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import NimbleExtensions
 
 enum FRIconAppearance: Int {
 	case light = 0
@@ -67,7 +68,7 @@ final class FRAppIconLoader: ObservableObject {
 }
 
 struct FRAppIconView: View {
-	private let app: AppInfoPresentable?
+	private let bundleURL: () -> URL?
 	private let size: CGFloat
 
 	@Environment(\.colorScheme) private var colorScheme
@@ -78,7 +79,18 @@ struct FRAppIconView: View {
 	@AppStorage("Feather.shouldChangeIconsBasedOffStyle") private var shouldChangeIconsBasedOffStyle: Bool = false
 	
 	init(app: AppInfoPresentable? = nil, size: CGFloat = 87) {
-		self.app = app
+		if let app {
+			bundleURL = { Storage.shared.getAppDirectory(for: app) }
+		} else {
+			bundleURL = { Bundle.main.bundleURL }
+		}
+		self.size = size
+	}
+
+	init(appDirectory: URL?, size: CGFloat) {
+		bundleURL = {
+			appDirectory.flatMap { FileManager.default.getPath(in: $0, for: "app") }
+		}
 		self.size = size
 	}
 
@@ -105,17 +117,10 @@ struct FRAppIconView: View {
 	}
 	
 	private func _load() {
-		let bundleURL: URL
-
-		if let app {
-			guard let url = Storage.shared.getAppDirectory(for: app) else { return }
-			bundleURL = url
-		} else {
-			bundleURL = Bundle.main.bundleURL
-		}
+		guard let url = bundleURL() else { return }
 
 		loader.load(
-			bundleURL: bundleURL,
+			bundleURL: url,
 			appearance: appearance,
 			tint: selectedColorHex,
 			isTinted: shouldTintIcons,
