@@ -16,24 +16,12 @@ struct DownloadHeaderContent: View {
 	let queuedCount: Int
 
 	var body: some View {
-		VStack(spacing: 12) {
-			DownloadItemView(
-				download: download,
-				usesCompactLayout: usesCompactLayout,
-				queuedCount: queuedCount
-			)
-			.id(ObjectIdentifier(download))
-
-			if !usesCompactLayout, queuedCount > 0 {
-				HStack {
-					Spacer()
-					Text(verbatim: "+\(queuedCount)")
-						.font(.caption)
-						.foregroundColor(.secondary)
-						.padding(.vertical, 4)
-				}
-			}
-		}
+		DownloadItemView(
+			download: download,
+			usesCompactLayout: usesCompactLayout,
+			queuedCount: queuedCount
+		)
+		.id(ObjectIdentifier(download))
 	}
 }
 
@@ -42,8 +30,6 @@ struct DownloadHeaderView: View {
 	@Environment(\.dynamicTypeSize) private var dynamicTypeSize
 	@ObservedObject var downloadManager: DownloadManager
 	@State private var displayedDownload: Download?
-	@State private var headerHeight: CGFloat = 0
-	@State private var visibleHeight: CGFloat = 0
 	@State private var statusBarInset: CGFloat = 0
 
 	private var usesCompactLayout: Bool {
@@ -57,42 +43,40 @@ struct DownloadHeaderView: View {
 		let downloads = downloadManager.manualDownloads
 		ZStack {
 			if let displayedDownload {
-				DownloadHeaderContent(
-					download: displayedDownload,
-					usesCompactLayout: usesCompactLayout,
-					queuedCount: max(0, downloads.count - 1)
-				)
-				.padding(.horizontal, usesCompactLayout ? 20 : 24)
-				.padding(.vertical, usesCompactLayout ? 4 : 12)
-				.frame(maxWidth: .infinity, minHeight: usesCompactLayout ? 44 : nil)
-				.modifier(DownloadHeaderSurface())
-				.padding(.horizontal, 20)
-				.fixedSize(horizontal: false, vertical: true)
-				.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-					headerHeight = height
-					guard !downloadManager.manualDownloads.isEmpty else { return }
-					withAnimation(reduceMotion ? nil : .smooth) { visibleHeight = height }
+				RootSafeAreaTopInset(
+					isPresented: !downloads.isEmpty,
+					reduceMotion: reduceMotion,
+					statusBarInset: $statusBarInset,
+					onDismiss: {
+						guard self.displayedDownload === displayedDownload, downloadManager.manualDownloads.isEmpty else { return }
+						self.displayedDownload = nil
+					}
+				) {
+					DownloadHeaderContent(
+						download: displayedDownload,
+						usesCompactLayout: usesCompactLayout,
+						queuedCount: max(0, downloads.count - 1)
+					)
+					.padding(.horizontal, 24)
+					.padding(.vertical, usesCompactLayout ? 4 : 12)
+					// Match the floating tab bar, allowing larger text to expand the capsule.
+					.frame(maxWidth: .infinity, minHeight: usesCompactLayout ? 62 : nil)
+					.modifier(DownloadHeaderSurface())
+					.padding(.horizontal, 20)
+					.fixedSize(horizontal: false, vertical: true)
+					.dynamicTypeSize(dynamicTypeSize)
 				}
+				.fixedSize(horizontal: false, vertical: true)
 			}
 		}
-		.modifier(DownloadHeaderReveal(height: visibleHeight, statusBarInset: $statusBarInset))
+		.allowsHitTesting(false)
 		// Anchor to the window's status bar, independent of the extra navigation inset.
 		.padding(.top, max(statusBarInset - 6, 0))
 		.ignoresSafeArea(.container, edges: .top)
 		.onChange(of: downloads.first.map(ObjectIdentifier.init), initial: true) { _, _ in
+			// Retain the complete departing row until UIKit finishes the slide.
 			if let first = downloads.first {
 				displayedDownload = first
-				// A new download can reverse a dismissal without changing the measured height.
-				withAnimation(reduceMotion ? nil : .smooth) { visibleHeight = headerHeight }
-			} else if let departing = displayedDownload {
-				// Keep the complete row and its glass alive until both have left the screen.
-				withAnimation(reduceMotion ? nil : .smooth, completionCriteria: .removed) {
-					visibleHeight = 0
-				} completion: {
-					guard displayedDownload === departing, downloadManager.manualDownloads.isEmpty else { return }
-					displayedDownload = nil
-					headerHeight = 0
-				}
 			}
 		}
 	}
@@ -107,29 +91,6 @@ extension View {
 	}
 }
 
-/// Slide the intact capsule through the space below the status bar. The navigation
-/// inset follows the same animated height, including when the slide reverses.
-private struct DownloadHeaderReveal: ViewModifier, Animatable {
-	var height: CGFloat
-	@Binding var statusBarInset: CGFloat
-
-	var animatableData: CGFloat {
-		get { height }
-		set { height = newValue }
-	}
-
-	func body(content: Content) -> some View {
-		let inset = max(0, height)
-		content
-			.frame(height: inset, alignment: .bottom)
-			.clipped()
-			.background {
-				RootSafeAreaTopInset(inset: inset, statusBarInset: $statusBarInset)
-					.frame(width: 0, height: 0)
-			}
-	}
-}
-
 /// Adds to the root view controller's top safe area.
 ///
 /// `safeAreaInset`/`safeAreaBar` are not usable here: they adjust the SwiftUI
@@ -137,60 +98,170 @@ private struct DownloadHeaderReveal: ViewModifier, Animatable {
 /// the window's, so it never moves and the header ends up on top of it.
 /// `additionalSafeAreaInsets` changes the UIKit safe area the bar actually
 /// reads, which is what lets the bar drop below the header.
-private struct RootSafeAreaTopInset: UIViewRepresentable {
-	let inset: CGFloat
+private struct RootSafeAreaTopInset<Content: View>: UIViewControllerRepresentable {
+	let isPresented: Bool
+	let reduceMotion: Bool
 	@Binding var statusBarInset: CGFloat
+	let onDismiss: () -> Void
+	@ViewBuilder let content: () -> Content
 
-	func makeUIView(context: Context) -> UIView {
-		let view = UIView()
-		view.isUserInteractionEnabled = false
-		return view
+	final class ClipController: UIViewController {
+		let banner: UIHostingController<Content>
+		var target: CGFloat?
+		var update: ((ClipController) -> Void)?
+		private var updateQueued = false
+
+		init(content: Content) {
+			banner = UIHostingController(rootView: content)
+			super.init(nibName: nil, bundle: nil)
+			// The window inset already positions the capsule. It must not increase its measured height.
+			banner.safeAreaRegions = []
+		}
+
+		required init?(coder: NSCoder) { nil }
+
+		override func viewDidLoad() {
+			super.viewDidLoad()
+			view.clipsToBounds = true
+			view.isUserInteractionEnabled = false
+			addChild(banner)
+			banner.view.backgroundColor = .clear
+			banner.view.isHidden = true
+			banner.view.frame = view.bounds
+			banner.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+			view.addSubview(banner.view)
+			banner.didMove(toParent: self)
+		}
+
+		override func viewIsAppearing(_ animated: Bool) {
+			super.viewIsAppearing(animated)
+			scheduleUpdate()
+		}
+
+		override func viewDidLayoutSubviews() {
+			super.viewDidLayoutSubviews()
+			scheduleUpdate()
+		}
+
+		// SwiftUI can configure the overlay before it has a window while an alert closes.
+		// Apply the latest state after attachment and layout, outside the current layout pass.
+		func scheduleUpdate() {
+			guard !updateQueued else { return }
+			updateQueued = true
+			DispatchQueue.main.async { [weak self] in
+				guard let self else { return }
+				updateQueued = false
+				update?(self)
+			}
+		}
 	}
 
-	func updateUIView(_ uiView: UIView, context: Context) {
-		let inset = self.inset
-		DispatchQueue.main.async {
-			guard let window = uiView.window else { return }
+	func makeUIViewController(context: Context) -> ClipController {
+		ClipController(content: content())
+	}
 
-			// The window's own inset, which additionalSafeAreaInsets does not
-			// touch, so it stays the true status bar height and gives the header
-			// something stable to sit against.
-			let top = window.safeAreaInsets.top
-			if abs(statusBarInset - top) > 0.5 {
-				statusBarInset = top
-			}
+	func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: ClipController, context: Context) -> CGSize? {
+		guard let width = proposal.width else { return nil }
+		return uiViewController.banner.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+	}
 
-			guard let root = window.rootViewController else { return }
-			guard root.additionalSafeAreaInsets.top != inset else { return }
+	private func navigation(in controller: UIViewController) -> UINavigationController? {
+		if let navigation = controller as? UINavigationController { return navigation }
+		if let tabs = controller as? UITabBarController, let selected = tabs.selectedViewController {
+			return navigation(in: selected)
+		}
+		for child in controller.children where child.viewIfLoaded?.window != nil {
+			if let match = navigation(in: child) { return match }
+		}
+		return nil
+	}
+
+	func updateUIViewController(_ controller: ClipController, context: Context) {
+		if isPresented { controller.banner.rootView = content() }
+		controller.update = applyInset
+		controller.scheduleUpdate()
+	}
+
+	private func applyInset(to controller: ClipController) {
+		guard let window = controller.viewIfLoaded?.window, let root = window.rootViewController else { return }
+		let top = window.safeAreaInsets.top
+		if abs(statusBarInset - top) > 0.5 {
+			statusBarInset = top
+		}
+		let height = controller.view.bounds.height
+		guard height > 0 else {
+			if !isPresented { onDismiss() }
+			return
+		}
+		let inset = isPresented ? height : 0
+		guard controller.target != inset else { return }
+		if controller.target == nil {
+			controller.banner.view.transform = CGAffineTransform(translationX: 0, y: -height)
+			controller.banner.view.isHidden = false
+		}
+		controller.target = inset
+
+		// Commit one destination so UIKit can animate the bar and scroll view together.
+		root.view.layoutIfNeeded()
+		let nav = navigation(in: root)
+		let changes = {
+			controller.banner.view.transform = CGAffineTransform(translationX: 0, y: inset - height)
 			root.additionalSafeAreaInsets.top = inset
+			root.view.layoutIfNeeded()
+			nav?.view.setNeedsLayout()
+			nav?.view.layoutIfNeeded()
+		}
+		let complete = {
+			if !isPresented, controller.target == 0 { onDismiss() }
+		}
+		if reduceMotion {
+			UIView.performWithoutAnimation(changes)
+			complete()
+			return
+		}
+
+		// Ask for high refresh only during the slide. The link never drives layout.
+		var endHighRefresh: (() -> Void)?
+		#if !targetEnvironment(macCatalyst)
+		if #available(iOS 18, *), let scene = window.windowScene, scene.screen.maximumFramesPerSecond >= 120 {
+			let link = UIUpdateLink(windowScene: scene)
+			link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+			link.isEnabled = true
+			endHighRefresh = { link.isEnabled = false }
+		}
+		#endif
+		UIView.animate(
+			withDuration: 0.36, delay: 0,
+			options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut],
+			animations: changes
+		) { _ in
+			endHighRefresh?()
+			complete()
 		}
 	}
 }
 
 
 private struct DownloadHeaderSurface: ViewModifier {
+	@Environment(\.colorScheme) private var colorScheme
+	@Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
 	@ViewBuilder
 	func body(content: Content) -> some View {
 		if #available(iOS 26, *) {
-			content.background {
-				SystemGlassBackdrop()
+			if reduceTransparency {
+				content.glassEffect(.regular, in: .capsule)
+			} else {
+				let ink: Color = colorScheme == .dark ? .white : .black
+				content
+					.foregroundStyle(ink, ink.opacity(0.85))
+					.glassEffect(.clear, in: .capsule)
+					.background(Color(uiColor: .systemBackground).opacity(0.3), in: .capsule)
 			}
 		} else {
 			content.background(.regularMaterial, in: Capsule())
 		}
 	}
-}
-
-@available(iOS 26, *)
-private struct SystemGlassBackdrop: UIViewRepresentable {
-	func makeUIView(context: Context) -> UIVisualEffectView {
-		let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
-		glass.cornerConfiguration = .capsule()
-		glass.isUserInteractionEnabled = false
-		return glass
-	}
-
-	func updateUIView(_ uiView: UIVisualEffectView, context: Context) {}
 }
 
 struct DownloadItemView: View {
@@ -211,7 +282,7 @@ struct DownloadItemView: View {
 		let percentage = Text(verbatim: "\(Int(overallProgress * 100))%")
 			.contentTransition(.numericText())
 
-		VStack(alignment: .leading, spacing: 4) {
+		VStack(alignment: .leading, spacing: usesCompactLayout ? 6 : 4) {
 			if usesCompactLayout {
 				HStack(alignment: .firstTextBaseline, spacing: 8) {
 					filename
@@ -237,7 +308,17 @@ struct DownloadItemView: View {
 					}
 				}
 			} else {
-				filename
+				// A separate count row would resize the whole Library when the queue advances.
+				HStack(alignment: .firstTextBaseline, spacing: 8) {
+					filename
+					Spacer(minLength: 0)
+					if queuedCount > 0 {
+						Text(verbatim: "+\(queuedCount)")
+							.font(.caption)
+							.foregroundStyle(.secondary)
+							.fixedSize()
+					}
+				}
 				progressBar
 				HStack {
 					percentage

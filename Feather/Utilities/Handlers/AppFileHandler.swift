@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 import Zip
 import SwiftUI
 
@@ -56,6 +57,8 @@ final class AppFileHandler: NSObject, @unchecked Sendable {
 		}
 		
 		let download = self._download
+		// Zip reports each entry. Let a slow UI consume the newest value, including 100%.
+		let pendingProgress = OSAllocatedUnfairLock<Double?>(initialState: nil)
 		
 		try await withCheckedThrowingContinuation { continuation in
 			DispatchQueue.global(qos: .utility).async {
@@ -67,8 +70,17 @@ final class AppFileHandler: NSObject, @unchecked Sendable {
 						password: nil,
 						progress: { progress in
 							if let download = download {
+								let needsUpdate = pendingProgress.withLock { pending in
+									let isFirst = pending == nil
+									pending = progress
+									return isFirst
+								}
+								guard needsUpdate else { return }
 								DispatchQueue.main.async {
-									download.unpackageProgress = progress
+									download.unpackageProgress = pendingProgress.withLock { pending in
+										defer { pending = nil }
+										return pending ?? progress
+									}
 									
 									#if !targetEnvironment(macCatalyst)
 									if #available(iOS 26.0, *) {
